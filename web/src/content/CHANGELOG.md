@@ -5,6 +5,15 @@ Headings are `version — date` (YYYY-MM-DD).
 
 ---
 
+## v0.139.1 — 2026-12-28
+
+### Fixed
+- **A photo in a format the portal cannot show is now turned away with a message, instead of being stored.** PNG, JPG, GIF and WebP are accepted. Anything else used to upload quite happily and then appear on your module page as a broken picture, with nothing saying why. **Photos you have already uploaded are unaffected**, and CAD drawings are unchanged — those are still accepted in any format, and now always arrive as a download rather than opening in the browser.
+- **Deleting a module, changing its status, or removing a photo now tells you when it did not work.** All three could fail silently: the page simply returned and looked exactly as though the change had gone through. The likeliest case is a module that cannot be deleted because other records still point at it — which now says so, rather than appearing to vanish and then still being in your list.
+- **Your drawing is now saved before the track and industry records that are derived from it.** If a save fails part-way, the work you did in the builder is kept and the records catch up on the next save. Before, the order was the other way round, so the drawing was the part that was lost. **Nothing about how a module is stored has changed** — only which half is written first.
+
+---
+
 ## v0.139.0 — 2026-09-05
 
 ### Added
