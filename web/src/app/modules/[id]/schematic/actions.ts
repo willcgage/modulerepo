@@ -19,6 +19,19 @@ export type ModuleDimensions = {
   mainline_length_inches: string;
 };
 
+/**
+ * A row id the document claims, or null if it is not one.
+ *
+ * ⛔ THE IDS IN THE DOCUMENT COME FROM THE BROWSER. They are also joined with
+ * commas into PostgREST `in (…)` filters below, so a value like `"1,2"` would
+ * widen the filter and change which rows survive the sweep. Anything that is
+ * not a positive integer is treated as "no row yet", which makes the track or
+ * industry insert instead — the honest reading of an id we cannot use.
+ */
+function rowId(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
+}
+
 function toNullableNumber(value: string): number | null {
   const trimmed = value.trim();
   if (!trimmed) return null;
@@ -96,14 +109,43 @@ export async function saveModuleSchematic(
     redirect(`/modules/${moduleId}`);
   }
 
-  if (doc) {
-    if (
-      typeof doc.lengthInches !== "number" ||
+  if (
+    doc &&
+    (typeof doc.lengthInches !== "number" ||
       !Array.isArray(doc.endplates) ||
-      !Array.isArray(doc.tracks)
-    ) {
-      return { error: "Invalid schematic — missing length, endplates or tracks." };
-    }
+      !Array.isArray(doc.tracks))
+  ) {
+    return { error: "Invalid schematic — missing length, endplates or tracks." };
+  }
+
+  /**
+   * ⭐⭐ THE DOCUMENT IS WRITTEN FIRST, AND THE ROWS BELOW IT AFTER.
+   *
+   * There is no transaction here — the Supabase client has none, and the sync
+   * below is a dozen separate writes. So the only real question is which half a
+   * failure part-way through should leave behind, and that follows from which
+   * one is the record: the DOCUMENT is what the owner drew and what
+   * Free-Dispatcher consumes, while `module_tracks` / `freemon_industries` /
+   * `freemon_endplates` SHADOW it. Writing the doc last meant a sync that died
+   * on step 7 threw away the owner's drawing AND left the shadow half-new.
+   * Writing it first loses nothing the next save cannot repair: every shadow
+   * row is re-derived from the doc, and the deletes below sweep whatever ids a
+   * failed run orphaned, because an orphan is by definition not in `keptIds`.
+   *
+   * shortcut: not atomic — between the two writes the shadow rows lag the
+   * drawing, and the catalogue reads them. Move the sync into one `rpc()` on a
+   * Postgres function if that window ever matters.
+   */
+  const nextVersion = doc ? (module.schematic_version ?? 0) + 1 : null;
+  const { error: docError } = await supabase
+    .from("freemon_modules")
+    .update({ schematic: doc, schematic_version: nextVersion })
+    .eq("id", moduleId);
+  if (docError) return { error: docError.message };
+
+  if (doc) {
+    // Set when an insert below hands the doc a row id it did not arrive with.
+    let assignedIds = false;
 
     // Sync the module's Track section (module_tracks) from the schematic tracks.
     // A route drawn across the board (#170) is through geometry, not a
@@ -154,7 +196,8 @@ export async function saveModuleSchematic(
       const authored = t.capacityFeet != null && t.capacityFeet > 0 ? t.capacityFeet : null;
       const trackName = t.trackName?.trim() || null;
 
-      if (t.moduleTrackId != null) {
+      const trackRowId = rowId(t.moduleTrackId);
+      if (trackRowId != null) {
         /**
          * ⛔ THE COLUMN IS OMITTED, NOT NULLED, when nothing is authored.
          *
@@ -172,10 +215,10 @@ export async function saveModuleSchematic(
             track_name: trackName,
             ...(authored != null ? { capacity_scale_feet: authored } : {}),
           })
-          .eq("id", t.moduleTrackId)
+          .eq("id", trackRowId)
           .eq("module_id", moduleId);
         if (error) return { error: error.message };
-        keptIds.push(t.moduleTrackId);
+        keptIds.push(trackRowId);
       } else {
         const { data: inserted, error } = await supabase
           .from("module_tracks")
@@ -184,6 +227,7 @@ export async function saveModuleSchematic(
           .single();
         if (error || !inserted) return { error: error?.message ?? "insert failed" };
         t.moduleTrackId = inserted.id;
+        assignedIds = true;
         keptIds.push(inserted.id);
       }
     }
@@ -198,7 +242,7 @@ export async function saveModuleSchematic(
     // (name/type/track) the catalog and Free-Dispatcher read. Map each
     // industry's doc track id → its module_tracks id (null = on the main).
     const trackIdOf = (docTrackId: string): number | null =>
-      doc.tracks.find((t) => t.id === docTrackId)?.moduleTrackId ?? null;
+      rowId(doc.tracks.find((t) => t.id === docTrackId)?.moduleTrackId);
     const industries = doc.industries ?? [];
     const keptInd: number[] = [];
     // New rows get industry_number above the current max, so we never collide
@@ -215,14 +259,15 @@ export async function saveModuleSchematic(
       const name = ind.name?.trim() || "Industry";
       const type = (ind.type ?? "").trim() || "other";
       const track_id = trackIdOf(ind.track);
-      if (ind.moduleIndustryId != null) {
+      const indRowId = rowId(ind.moduleIndustryId);
+      if (indRowId != null) {
         const { error } = await supabase
           .from("freemon_industries")
           .update({ industry_name: name, industry_type: type, track_id })
-          .eq("id", ind.moduleIndustryId)
+          .eq("id", indRowId)
           .eq("module_id", moduleId);
         if (error) return { error: error.message };
-        keptInd.push(ind.moduleIndustryId);
+        keptInd.push(indRowId);
       } else {
         // NOT-NULL columns without a default (label, industry_number) are set
         // explicitly so an insert never depends on a DB trigger.
@@ -240,6 +285,7 @@ export async function saveModuleSchematic(
           .single();
         if (error || !inserted) return { error: error?.message ?? "industry insert failed" };
         ind.moduleIndustryId = inserted.id;
+        assignedIds = true;
         keptInd.push(inserted.id);
       }
     }
@@ -369,15 +415,19 @@ export async function saveModuleSchematic(
         if (error) return { error: error.message };
       }
     }
+
+    // The inserts above wrote their new row ids back into `doc`; the copy saved
+    // before the sync predates them. Re-save only when that actually happened,
+    // so an ordinary edit still costs one write — and without bumping the
+    // version a second time, because this is the same save.
+    if (assignedIds) {
+      const { error } = await supabase
+        .from("freemon_modules")
+        .update({ schematic: doc })
+        .eq("id", moduleId);
+      if (error) return { error: error.message };
+    }
   }
-
-  const nextVersion = doc ? (module.schematic_version ?? 0) + 1 : null;
-  const { error } = await supabase
-    .from("freemon_modules")
-    .update({ schematic: doc, schematic_version: nextVersion })
-    .eq("id", moduleId);
-
-  if (error) return { error: error.message };
 
   revalidatePath(`/modules/${moduleId}`);
   revalidatePath(`/modules/${moduleId}/schematic`);

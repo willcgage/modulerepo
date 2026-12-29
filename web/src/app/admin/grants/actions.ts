@@ -22,11 +22,21 @@ export async function createGrant(formData: FormData) {
   if (!userId) fail("Choose an owner to grant access to.");
   if (!eventName) fail("Event name is required.");
 
+  // A server action takes whatever it is sent, date box or not, and
+  // `toISOString()` on an unparseable date throws a RangeError — a 500 page
+  // where a message belongs.
+  let expires: string | null = null;
+  if (expiresAt) {
+    const when = new Date(expiresAt);
+    if (Number.isNaN(when.getTime())) fail("Enter a valid expiry date.");
+    expires = when.toISOString();
+  }
+
   const { error } = await supabase.from("show_master_grants").insert({
     user_id: userId,
     event_name: eventName,
     granted_by: admin.id,
-    expires_at: expiresAt ? new Date(expiresAt).toISOString() : null,
+    expires_at: expires,
   });
 
   if (error) fail(error.message);

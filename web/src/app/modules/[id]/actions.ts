@@ -9,6 +9,15 @@ function path(moduleId: number) {
   return `/modules/${moduleId}`;
 }
 
+/** Back to the module page carrying a message, the way uploadImage always has. */
+function fail(moduleId: number, message: string): never {
+  redirect(`${path(moduleId)}?error=${encodeURIComponent(message)}`);
+}
+
+function extensionOf(fileName: string): string {
+  return fileName.split(".").pop()?.toLowerCase() ?? "";
+}
+
 async function requireOwnedModule(supabase: Awaited<ReturnType<typeof createClient>>, moduleId: number) {
   const {
     data: { user },
@@ -29,12 +38,18 @@ async function requireOwnedModule(supabase: Awaited<ReturnType<typeof createClie
 
 // ---- Module status / delete -------------------------------------------
 
+/** Mirrors the freemon_modules.status CHECK constraint. */
+const STATUSES = new Set(["active", "inactive", "archived"]);
+
 export async function updateModuleStatus(moduleId: number, formData: FormData) {
   const supabase = await createClient();
   await requireOwnedModule(supabase, moduleId);
 
   const status = (formData.get("status") ?? "").toString();
-  await supabase.from("freemon_modules").update({ status }).eq("id", moduleId);
+  if (!STATUSES.has(status)) fail(moduleId, "Unknown module status.");
+
+  const { error } = await supabase.from("freemon_modules").update({ status }).eq("id", moduleId);
+  if (error) fail(moduleId, `Status change failed: ${error.message}`);
   revalidatePath(path(moduleId));
 }
 
@@ -42,7 +57,10 @@ export async function deleteModule(moduleId: number) {
   const supabase = await createClient();
   await requireOwnedModule(supabase, moduleId);
 
-  await supabase.from("freemon_modules").delete().eq("id", moduleId);
+  // A module with rows pointing at it is refused by the database; unchecked,
+  // the redirect below made that look like a successful delete.
+  const { error } = await supabase.from("freemon_modules").delete().eq("id", moduleId);
+  if (error) fail(moduleId, `Delete failed: ${error.message}`);
   redirect("/modules");
 }
 
@@ -66,6 +84,26 @@ export async function deleteModule(moduleId: number) {
 
 // ---- Images ---------------------------------------------------------------
 
+/**
+ * The extensions an owner may attach as a module photo, and the type each is
+ * SERVED as.
+ *
+ * ⛔⛔ THE BROWSER'S OWN Content-Type IS NOT USED, AND THE REASON IS THE
+ * BUCKET POLICY. `public_read_active_module_images` makes every object under an
+ * `active` module readable by anyone, and a module is `active` the moment it is
+ * created — so with registration open, "upload any bytes under any declared
+ * type" was "host any page you like on this domain". Deriving the type from an
+ * extension we recognise, and refusing the rest, closes that without touching
+ * the policy. A real PNG is unaffected: its extension and its type agree.
+ */
+const IMAGE_TYPES: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+};
+
 export async function uploadImage(moduleId: number, formData: FormData) {
   const supabase = await createClient();
   await requireOwnedModule(supabase, moduleId);
@@ -75,16 +113,21 @@ export async function uploadImage(moduleId: number, formData: FormData) {
     return;
   }
 
+  const contentType = IMAGE_TYPES[extensionOf(file.name)];
+  if (!contentType) {
+    fail(moduleId, `Images must be one of: ${Object.keys(IMAGE_TYPES).join(", ")}.`);
+  }
+
   const caption = (formData.get("caption") ?? "").toString().trim() || null;
   const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
   const storagePath = `${moduleId}/${randomUUID()}-${safeName}`;
 
   const { error: uploadError } = await supabase.storage
     .from("module-images")
-    .upload(storagePath, file, { contentType: file.type || "application/octet-stream" });
+    .upload(storagePath, file, { contentType });
 
   if (uploadError) {
-    redirect(`${path(moduleId)}?error=${encodeURIComponent(`Image upload failed: ${uploadError.message}`)}`);
+    fail(moduleId, `Image upload failed: ${uploadError.message}`);
   }
 
   const { count } = await supabase
@@ -92,12 +135,18 @@ export async function uploadImage(moduleId: number, formData: FormData) {
     .select("id", { count: "exact", head: true })
     .eq("module_id", moduleId);
 
-  await supabase.from("module_images").insert({
+  const { error } = await supabase.from("module_images").insert({
     module_id: moduleId,
     storage_path: storagePath,
     caption,
     display_order: count ?? 0,
   });
+  if (error) {
+    // Nothing links to the object now, but the bucket still serves it — take it
+    // back out rather than leave a public file no page can reach or delete.
+    await supabase.storage.from("module-images").remove([storagePath]);
+    fail(moduleId, `Image upload failed: ${error.message}`);
+  }
   revalidatePath(path(moduleId));
 }
 
@@ -105,8 +154,14 @@ export async function deleteImage(imageId: number, moduleId: number, storagePath
   const supabase = await createClient();
   await requireOwnedModule(supabase, moduleId);
 
-  await supabase.from("module_images").delete().eq("id", imageId);
-  await supabase.storage.from("module-images").remove([storagePath]);
+  const { error } = await supabase.from("module_images").delete().eq("id", imageId);
+  if (error) fail(moduleId, `Could not remove the image: ${error.message}`);
+
+  const { error: storageError } = await supabase.storage
+    .from("module-images")
+    .remove([storagePath]);
+  // The row is gone either way; say so, because the file is still public.
+  if (storageError) fail(moduleId, `Image removed from the page, but the file is still stored: ${storageError.message}`);
   revalidatePath(path(moduleId));
 }
 
@@ -151,14 +206,25 @@ export async function uploadSchematic(moduleId: number, formData: FormData) {
   }
 
   const caption = (formData.get("caption") ?? "").toString().trim() || null;
-  const storagePath = `${moduleId}/${randomUUID()}-${file.name}`;
+  // Was missing here while its twin above has always had it: a filename is the
+  // storage key, so the same cleaning applies.
+  const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const storagePath = `${moduleId}/${randomUUID()}-${safeName}`;
+
+  // ⛔ SAME PUBLIC BUCKET, SAME RULE as module-images above — but the answer is
+  // different, because the whole point of this bucket is CAD files we do not
+  // and should not recognise. So the extension list stays open and the TYPE is
+  // closed instead: a drawing is served as a download, never as a page. Only
+  // PDF, which is a declared format here, keeps its own type.
+  const contentType =
+    extensionOf(file.name) === "pdf" ? "application/pdf" : "application/octet-stream";
 
   const { error: uploadError } = await supabase.storage
     .from("module-schematics")
-    .upload(storagePath, file, { contentType: file.type || undefined });
+    .upload(storagePath, file, { contentType });
 
   if (uploadError) {
-    return;
+    fail(moduleId, `Drawing upload failed: ${uploadError.message}`);
   }
 
   const { count } = await supabase
@@ -166,7 +232,7 @@ export async function uploadSchematic(moduleId: number, formData: FormData) {
     .select("id", { count: "exact", head: true })
     .eq("module_id", moduleId);
 
-  await supabase.from("module_schematics").insert({
+  const { error } = await supabase.from("module_schematics").insert({
     module_id: moduleId,
     storage_path: storagePath,
     file_name: file.name,
@@ -174,6 +240,10 @@ export async function uploadSchematic(moduleId: number, formData: FormData) {
     caption,
     display_order: count ?? 0,
   });
+  if (error) {
+    await supabase.storage.from("module-schematics").remove([storagePath]);
+    fail(moduleId, `Drawing upload failed: ${error.message}`);
+  }
   revalidatePath(path(moduleId));
 }
 
@@ -181,7 +251,12 @@ export async function deleteSchematic(schematicId: number, moduleId: number, sto
   const supabase = await createClient();
   await requireOwnedModule(supabase, moduleId);
 
-  await supabase.from("module_schematics").delete().eq("id", schematicId);
-  await supabase.storage.from("module-schematics").remove([storagePath]);
+  const { error } = await supabase.from("module_schematics").delete().eq("id", schematicId);
+  if (error) fail(moduleId, `Could not remove the drawing: ${error.message}`);
+
+  const { error: storageError } = await supabase.storage
+    .from("module-schematics")
+    .remove([storagePath]);
+  if (storageError) fail(moduleId, `Drawing removed from the page, but the file is still stored: ${storageError.message}`);
   revalidatePath(path(moduleId));
 }
